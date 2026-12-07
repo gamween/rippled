@@ -39,11 +39,14 @@
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/Units.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -2856,6 +2859,355 @@ private:
         runScenario(legacy, 5);
     }
 
+    struct ZeroPayoutVault
+    {
+        static constexpr std::int64_t kAliceDeposit = 26;
+        static constexpr std::int64_t kBobDeposit = 4;
+        static constexpr std::int64_t kTotalShares = kAliceDeposit + kBobDeposit;
+        static constexpr std::int64_t kLoanPrincipal = 23;
+        static constexpr std::int64_t kAssetsAfterDefault = kTotalShares - kLoanPrincipal;
+        static constexpr std::int64_t kRequestAmount = 1;
+        static constexpr std::int64_t kSharesBurned =
+            (kTotalShares * kRequestAmount) / kAssetsAfterDefault;
+        static constexpr std::uint32_t kGracePeriodSecs = 60;
+        static constexpr std::uint32_t kPaymentIntervalSecs = 120;
+        static constexpr std::chrono::seconds kSubscriptionOffset{60};
+        static constexpr std::chrono::seconds kInvestmentWindow{300};
+
+        static_assert(kSharesBurned == kBobDeposit);
+
+        test::jtx::Account issuer;
+        test::jtx::Account alice;
+        test::jtx::Account bob;
+        PrettyAsset asset;
+        MPTIssue share;
+        test::jtx::Vault vault;
+        Keylet vaultKeylet;
+    };
+
+    struct ZeroPayoutCase
+    {
+        std::string_view label;
+        FeatureBitset features;
+        VaultVersion expectedVersion;
+        TER expectedTer;
+    };
+
+    [[nodiscard]] auto
+    zeroPayoutCases() const
+    {
+        auto const legacy = cashBasisAll_ - featureLendingProtocolV1_1;
+        // FixedPrecision vaults require fixCleanup3_6_0, so there is no pre-amendment case.
+        return std::to_array<ZeroPayoutCase>({
+            {
+                .label = "Legacy, pre-fixCleanup3_6_0",
+                .features = legacy - fixCleanup3_6_0,
+                .expectedVersion = VaultVersion::Legacy,
+                .expectedTer = tesSUCCESS,
+            },
+            {
+                .label = "Legacy, post-fixCleanup3_6_0",
+                .features = legacy,
+                .expectedVersion = VaultVersion::Legacy,
+                .expectedTer = tecPRECISION_LOSS,
+            },
+            {
+                .label = "CashBasis, pre-fixCleanup3_6_0",
+                .features = cashBasisAll_ - fixCleanup3_6_0,
+                .expectedVersion = VaultVersion::CashBasis,
+                .expectedTer = tesSUCCESS,
+            },
+            {
+                .label = "CashBasis, post-fixCleanup3_6_0",
+                .features = cashBasisAll_,
+                .expectedVersion = VaultVersion::CashBasis,
+                .expectedTer = tecPRECISION_LOSS,
+            },
+            {
+                .label = "FixedPrecision, post-fixCleanup3_6_0",
+                .features = all_,
+                .expectedVersion = VaultVersion::FixedPrecision,
+                .expectedTer = tecPRECISION_LOSS,
+            },
+        });
+    }
+
+    // Build an MPT vault whose defaulted loan leaves each share worth less than one asset unit,
+    // so converting a single unit of assets burns a handful of shares whose rounded-down payout
+    // is zero.
+    [[nodiscard]] std::optional<ZeroPayoutVault>
+    makeZeroPayoutVault(test::jtx::Env& env, std::uint32_t mptFlags, VaultVersion expectedVersion)
+    {
+        using namespace test::jtx;
+
+        Account const issuer{"issuer"};
+        Account const owner{"owner"};
+        Account const alice{"alice"};
+        Account const bob{"bob"};
+        Account const borrower{"borrower"};
+        env.fund(XRP(100'000), issuer, owner, alice, bob, borrower);
+        env.close();
+
+        MPTTester mpt{env, issuer, kMptInitNoFund};
+        mpt.create({.flags = mptFlags});
+        PrettyAsset const asset = mpt.issuanceID();
+        mpt.authorize({.account = owner});
+        mpt.authorize({.account = alice});
+        mpt.authorize({.account = bob});
+        mpt.authorize({.account = borrower});
+        env(pay(issuer, alice, asset(ZeroPayoutVault::kAliceDeposit)));
+        env(pay(issuer, bob, asset(ZeroPayoutVault::kBobDeposit)));
+        env.close();
+
+        Vault const vault{env};
+        // LendingProtocolV1_1 requires a closed-ended vault to attach a loan broker.
+        bool const closedEnded = env.current()->rules().enabled(featureLendingProtocolV1_1);
+        std::optional<NetClock::time_point> subscriptionDate;
+        auto const vaultKeylet = [&] {
+            if (closedEnded)
+            {
+                auto [createTx, keylet, subDate] = vault.createClosedEnded({
+                    .owner = owner,
+                    .asset = asset,
+                    .subscriptionOffset = ZeroPayoutVault::kSubscriptionOffset,
+                    .investmentWindow = ZeroPayoutVault::kInvestmentWindow,
+                });
+                subscriptionDate = subDate;
+                env(createTx);
+                env.close();
+                return keylet;
+            }
+
+            auto [createTx, keylet] = vault.create({.owner = owner, .asset = asset});
+            env(createTx);
+            env.close();
+            return keylet;
+        }();
+
+        env(vault.deposit({
+            .depositor = alice,
+            .id = vaultKeylet.key,
+            .amount = asset(ZeroPayoutVault::kAliceDeposit),
+        }));
+        env(vault.deposit({
+            .depositor = bob,
+            .id = vaultKeylet.key,
+            .amount = asset(ZeroPayoutVault::kBobDeposit),
+        }));
+        env.close();
+
+        if (subscriptionDate)
+            vault.closePastSubscription(*subscriptionDate);
+
+        auto const brokerKeylet =
+            keylet::loanBroker(owner.id(), SeqProxy::rawSequence(env.seq(owner)));
+        env(loan_broker::set(owner, vaultKeylet.key));
+        env.close();
+
+        auto const brokerSle = env.le(brokerKeylet);
+        if (!BEAST_EXPECT(brokerSle))
+            return std::nullopt;
+        auto const loanKeylet =
+            keylet::loan(brokerKeylet.key, SeqProxy::rawSequence(brokerSle->at(sfLoanSequence)));
+        env(loan::set(borrower, brokerKeylet.key, asset(ZeroPayoutVault::kLoanPrincipal).value()),
+            loan::kInterestRate(TenthBips32(0)),
+            loan::kGracePeriod(ZeroPayoutVault::kGracePeriodSecs),
+            loan::kPaymentInterval(ZeroPayoutVault::kPaymentIntervalSecs),
+            loan::kPaymentTotal(1),
+            Sig(sfCounterpartySignature, owner),
+            Fee(env.current()->fees().base * 2));
+        env.close();
+
+        env.close(
+            std::chrono::seconds{
+                ZeroPayoutVault::kPaymentIntervalSecs + ZeroPayoutVault::kGracePeriodSecs});
+        env(loan::manage(owner, loanKeylet.key, tfLoanDefault));
+        env.close();
+
+        // Advance past the investment window so withdrawals are permitted in the redemption phase.
+        if (subscriptionDate)
+            env.close(ZeroPayoutVault::kInvestmentWindow);
+
+        auto const vaultBefore = env.le(vaultKeylet);
+        if (!BEAST_EXPECT(vaultBefore))
+            return std::nullopt;
+        if (!BEAST_EXPECT(getVaultVersion(vaultBefore) == expectedVersion))
+            return std::nullopt;
+        MPTIssue const share{vaultBefore->at(sfShareMPTID)};
+        auto const issuanceBefore = env.le(keylet::mptokenIssuance(share.getMptID()));
+        if (!BEAST_EXPECT(issuanceBefore))
+            return std::nullopt;
+        env.memoize(Account{"vault", vaultBefore->at(sfAccount)});
+
+        if (!BEAST_EXPECT(
+                getAssetsTotal(vaultBefore) == Number{ZeroPayoutVault::kAssetsAfterDefault}))
+            return std::nullopt;
+        if (!BEAST_EXPECT(
+                vaultBefore->at(sfAssetsAvailable) == Number{ZeroPayoutVault::kAssetsAfterDefault}))
+            return std::nullopt;
+        if (!BEAST_EXPECT(issuanceBefore->at(sfOutstandingAmount) == ZeroPayoutVault::kTotalShares))
+            return std::nullopt;
+        if (!BEAST_EXPECT(
+                env.balance(alice, share).number() == Number{ZeroPayoutVault::kAliceDeposit}))
+            return std::nullopt;
+        if (!BEAST_EXPECT(env.balance(bob, share).number() == Number{ZeroPayoutVault::kBobDeposit}))
+            return std::nullopt;
+
+        return ZeroPayoutVault{
+            .issuer = issuer,
+            .alice = alice,
+            .bob = bob,
+            .asset = asset,
+            .share = share,
+            .vault = vault,
+            .vaultKeylet = vaultKeylet,
+        };
+    }
+
+    // Under fixCleanup3_6_0, sharesToAssetsWithdraw rounds down instead of to nearest, so an
+    // asset-denominated withdrawal can burn shares whose payout floors to zero. VaultWithdraw
+    // must refuse with tecPRECISION_LOSS rather than trip the ValidVault invariant.
+    void
+    testBugWithdrawByAssetsZeroPayout()
+    {
+        using namespace test::jtx;
+
+        auto const runCase = [this](ZeroPayoutCase const& testCase) {
+            testcase(std::format("VaultWithdraw by assets zero payout ({})", testCase.label));
+            Env env(*this, testCase.features);
+            auto const setup = makeZeroPayoutVault(env, tfMPTCanTransfer, testCase.expectedVersion);
+            if (!BEAST_EXPECT(setup))
+                return;
+            if (!BEAST_EXPECT(env.balance(setup->alice, setup->asset).number() == Number{0}))
+                return;
+
+            env(setup->vault.withdraw({
+                    .depositor = setup->alice,
+                    .id = setup->vaultKeylet.key,
+                    .amount = setup->asset(ZeroPayoutVault::kRequestAmount),
+                }),
+                Ter(testCase.expectedTer));
+            env.close();
+
+            auto const vaultAfter = env.le(setup->vaultKeylet);
+            auto const issuanceAfter = env.le(keylet::mptokenIssuance(setup->share.getMptID()));
+            if (!BEAST_EXPECT(vaultAfter && issuanceAfter))
+                return;
+
+            if (testCase.expectedTer == tesSUCCESS)
+            {
+                constexpr auto expectedAssets =
+                    ZeroPayoutVault::kAssetsAfterDefault - ZeroPayoutVault::kRequestAmount;
+                BEAST_EXPECT(getAssetsTotal(vaultAfter) == Number{expectedAssets});
+                BEAST_EXPECT(vaultAfter->at(sfAssetsAvailable) == Number{expectedAssets});
+                BEAST_EXPECT(
+                    issuanceAfter->at(sfOutstandingAmount) ==
+                    ZeroPayoutVault::kTotalShares - ZeroPayoutVault::kSharesBurned);
+                BEAST_EXPECT(
+                    env.balance(setup->alice, setup->share).number() ==
+                    Number{ZeroPayoutVault::kAliceDeposit - ZeroPayoutVault::kSharesBurned});
+                BEAST_EXPECT(
+                    env.balance(setup->alice, setup->asset).number() ==
+                    Number{ZeroPayoutVault::kRequestAmount});
+            }
+            else
+            {
+                BEAST_EXPECT(
+                    getAssetsTotal(vaultAfter) == Number{ZeroPayoutVault::kAssetsAfterDefault});
+                BEAST_EXPECT(
+                    vaultAfter->at(sfAssetsAvailable) ==
+                    Number{ZeroPayoutVault::kAssetsAfterDefault});
+                BEAST_EXPECT(
+                    issuanceAfter->at(sfOutstandingAmount) == ZeroPayoutVault::kTotalShares);
+                BEAST_EXPECT(
+                    env.balance(setup->alice, setup->share).number() ==
+                    Number{ZeroPayoutVault::kAliceDeposit});
+                BEAST_EXPECT(env.balance(setup->alice, setup->asset).number() == Number{0});
+            }
+        };
+
+        for (auto const& testCase : zeroPayoutCases())
+            runCase(testCase);
+    }
+
+    // Under fixCleanup3_6_0, sharesToAssetsWithdraw rounds down, so clawing back either all of a
+    // small holder's shares or a single asset unit can yield a zero recovery while the vault
+    // still holds assets. VaultClawback must refuse with tecPRECISION_LOSS rather than trip the
+    // ValidVault invariant.
+    void
+    testBugClawbackZeroRecovery()
+    {
+        using namespace test::jtx;
+
+        enum class ClawbackMode { AllShares, ByAmount };
+
+        auto const runCase = [this](ZeroPayoutCase const& testCase, ClawbackMode mode) {
+            std::string_view const modeLabel =
+                mode == ClawbackMode::AllShares ? "all shares" : "by amount";
+            testcase(
+                std::format("VaultClawback ({}) zero recovery ({})", modeLabel, testCase.label));
+
+            Env env(*this, testCase.features);
+            auto const setup = makeZeroPayoutVault(
+                env, tfMPTCanTransfer | tfMPTCanClawback, testCase.expectedVersion);
+            if (!BEAST_EXPECT(setup))
+                return;
+
+            Account const& holder = mode == ClawbackMode::AllShares ? setup->bob : setup->alice;
+            std::int64_t const sharesBefore = mode == ClawbackMode::AllShares
+                ? ZeroPayoutVault::kBobDeposit
+                : ZeroPayoutVault::kAliceDeposit;
+            std::optional<STAmount> const amount = mode == ClawbackMode::ByAmount
+                ? std::optional<STAmount>{setup->asset(ZeroPayoutVault::kRequestAmount).value()}
+                : std::nullopt;
+
+            env(setup->vault.clawback({
+                    .issuer = setup->issuer,
+                    .id = setup->vaultKeylet.key,
+                    .holder = holder,
+                    .amount = amount,
+                }),
+                Ter(testCase.expectedTer));
+            env.close();
+
+            auto const vaultAfter = env.le(setup->vaultKeylet);
+            auto const issuanceAfter = env.le(keylet::mptokenIssuance(setup->share.getMptID()));
+            if (!BEAST_EXPECT(vaultAfter && issuanceAfter))
+                return;
+
+            if (testCase.expectedTer == tesSUCCESS)
+            {
+                constexpr auto expectedAssets =
+                    ZeroPayoutVault::kAssetsAfterDefault - ZeroPayoutVault::kRequestAmount;
+                BEAST_EXPECT(getAssetsTotal(vaultAfter) == Number{expectedAssets});
+                BEAST_EXPECT(vaultAfter->at(sfAssetsAvailable) == Number{expectedAssets});
+                BEAST_EXPECT(
+                    issuanceAfter->at(sfOutstandingAmount) ==
+                    ZeroPayoutVault::kTotalShares - ZeroPayoutVault::kSharesBurned);
+                BEAST_EXPECT(
+                    env.balance(holder, setup->share).number() ==
+                    Number{sharesBefore - ZeroPayoutVault::kSharesBurned});
+            }
+            else
+            {
+                BEAST_EXPECT(
+                    getAssetsTotal(vaultAfter) == Number{ZeroPayoutVault::kAssetsAfterDefault});
+                BEAST_EXPECT(
+                    vaultAfter->at(sfAssetsAvailable) ==
+                    Number{ZeroPayoutVault::kAssetsAfterDefault});
+                BEAST_EXPECT(
+                    issuanceAfter->at(sfOutstandingAmount) == ZeroPayoutVault::kTotalShares);
+                BEAST_EXPECT(env.balance(holder, setup->share).number() == Number{sharesBefore});
+            }
+        };
+
+        for (auto const mode : std::to_array({ClawbackMode::AllShares, ClawbackMode::ByAmount}))
+        {
+            for (auto const& testCase : zeroPayoutCases())
+                runCase(testCase, mode);
+        }
+    }
+
 public:
     void
     run() override
@@ -2884,6 +3236,8 @@ public:
         testPrefundedFeeWithdraw();
         testUnsponsoredWithdrawToDistinctDestinationPreAmendment();
         testBugDepositUnderchargesAtFractionalSharePrice();
+        testBugWithdrawByAssetsZeroPayout();
+        testBugClawbackZeroRecovery();
     }
 };
 

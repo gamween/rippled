@@ -463,6 +463,18 @@ VaultClawback::doApply()
     if (sharesDestroyed == beast::kZero)
         return tecPRECISION_LOSS;
 
+    // Post-fixCleanup3_6_0: when a share is worth less than one unit of an integral asset, the
+    // rounded-down recovery can be zero. Burning shares without debiting a non-empty vault would
+    // fail the clawback invariant, so refuse instead, as VaultWithdraw does.
+    if (view().rules().enabled(fixCleanup3_6_0) && amount.asset() == vaultAsset &&
+        assetsRecovered == beast::kZero &&
+        (getAssetsTotal(vault) != beast::kZero ||
+         Number(vault->at(sfAssetsAvailable)) != beast::kZero))
+    {
+        JLOG(j_.debug()) << "VaultClawback: clawback rounds to zero assets";
+        return tecPRECISION_LOSS;
+    }
+
     // Number arithmetic can throw overflow_error when Scale and totals are large.
     if (view().rules().enabled(fixCleanup3_4_0))
     {

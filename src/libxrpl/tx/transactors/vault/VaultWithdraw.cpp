@@ -303,6 +303,7 @@ TER
 VaultWithdraw::doApply()
 {
     bool const fix340Enabled = view().rules().enabled(fixCleanup3_4_0);
+    bool const fix360Enabled = view().rules().enabled(fixCleanup3_6_0);
     auto const vault = view().peek(keylet::vault(ctx_.tx[sfVaultID]));
     auto const applyViewContext = ctx_.getApplyViewContext();
     if (!vault)
@@ -430,23 +431,29 @@ VaultWithdraw::doApply()
     }
 
     auto const assetsAvailable = vault->at(sfAssetsAvailable);
-    if (fix340Enabled && !isFinalWithdrawal)
+    if (!isFinalWithdrawal)
     {
-        // Fixed-shares path: a small share count can round to zero assets even though the vault has
-        // backing value. Reject rather than burn shares for a zero payout. The fixed-assets branch
-        // above has already rejected zero via the sharesRedeemed check.
-        if (amount.asset() == share && assetsWithdrawn == beast::kZero &&
+        // A small withdrawal can round to zero assets even though the vault has backing value:
+        // on the fixed-shares path (post-fixCleanup3_4_0), and on the fixed-assets path once
+        // fixCleanup3_6_0 rounds the payout down rather than to nearest. Reject rather than burn
+        // shares for a zero payout.
+        bool const checkZeroPayout = (fix340Enabled && amount.asset() == share) ||
+            (fix360Enabled && amount.asset() == vaultAsset);
+        if (checkZeroPayout && assetsWithdrawn == beast::kZero &&
             assetsTotalForWithdrawal(vault, waiveUnrealizedLoss) != beast::kZero)
         {
-            JLOG(j_.debug()) << "VaultWithdraw: fixed-share withdrawal rounds to zero assets";
+            JLOG(j_.debug()) << "VaultWithdraw: withdrawal rounds to zero assets";
             return tecPRECISION_LOSS;
         }
 
-        // A non-zero payout can be too small to change the stored balance at
-        // STAmount's precision. Shares would still be burned, reject it instead.
-        if (auto const ter = checkDebitNotDust(vault, assetsWithdrawn, j_, "VaultWithdraw");
-            !isTesSuccess(ter))
-            return ter;
+        if (fix340Enabled)
+        {
+            // A non-zero payout can be too small to change the stored balance at
+            // STAmount's precision. Shares would still be burned, reject it instead.
+            if (auto const ter = checkDebitNotDust(vault, assetsWithdrawn, j_, "VaultWithdraw");
+                !isTesSuccess(ter))
+                return ter;
+        }
     }
 
     // Post-fixCleanup3_3_0: preclaim already validated all freeze conditions
